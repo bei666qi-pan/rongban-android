@@ -60,4 +60,27 @@ class ProtocolTest {
    assertTrue(e?.message.orEmpty().contains("未授权"))
   } finally {server.shutdown()}
  }
+ @Test fun aKeyCanOnlyBeReusedAtItsOriginalNetworkOrigin() {
+  val old=ProviderConfig(baseUrl="https://example.test/v1")
+  assertTrue(old.copy(baseUrl="https://EXAMPLE.test:443/v2").canReuseKey(old))
+  assertFalse(old.copy(baseUrl="https://different.test/v1").canReuseKey(old))
+  assertFalse(old.copy(baseUrl="https://example.test:8443/v1").canReuseKey(old))
+  assertFalse(old.copy(baseUrl="https://u:p@example.test/v1").canReuseKey(old))
+  assertFalse(old.copy(baseUrl="https://example.test/v1?key=x").canReuseKey(old))
+  assertFalse(ProviderConfig(baseUrl="http://localhost:8080/v1").canReuseKey(ProviderConfig(baseUrl="https://localhost:8080/v1")))
+ }
+ @Test fun streamingNeverFollowsRedirectToAnotherServer()=runBlocking {
+  val model=MockWebServer()
+  val downstream=MockWebServer()
+  model.start();downstream.start()
+  try {
+   model.enqueue(MockResponse().setResponseCode(302).setHeader("Location",downstream.url("/transferred")))
+   downstream.enqueue(MockResponse().setResponseCode(418))
+   val config=ProviderConfig(protocol="anthropic",baseUrl=model.url("/v1").toString())
+   val e=runCatching {AiClient(OkHttpClient()).complete(config,"synthetic-key",listOf("user" to "synthetic text"))}.exceptionOrNull()
+   assertTrue(e?.message.orEmpty().contains("重定向"))
+   assertEquals(1,model.requestCount)
+   assertEquals(0,downstream.requestCount)
+  } finally {model.shutdown();downstream.shutdown()}
+ }
 }
