@@ -71,7 +71,17 @@ jobs:
       profile: pixel_6
       ram-size: 2048M
       disable-animations: true
-      script: ./gradlew :app:connectedDebugAndroidTest
+      script: |
+       ./gradlew :app:connectedDebugAndroidTest
+       if [ "$GITHUB_HEAD_REF" = "polish/rongban-remember-to-card" ]; then bash scripts/capture_offline.sh; fi
+   - name: Upload offline journey (throwaway emulator, synthetic data)
+     if: always() && github.head_ref == 'polish/rongban-remember-to-card'
+     uses: actions/upload-artifact@v4
+     with:
+      name: offline-journey
+      path: output/journey/
+      if-no-files-found: warn
+      retention-days: 5
    - uses: actions/upload-artifact@v4
      if: always()
      with:

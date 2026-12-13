@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -30,7 +31,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -41,20 +46,20 @@ import dagger.hilt.android.AndroidEntryPoint
 import io.github.bei666qipan.rongban.cards.CardActivity
 import io.github.bei666qipan.rongban.core.*
 import kotlinx.coroutines.launch
-import java.time.LocalDate
-import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @AndroidEntryPoint class MainActivity : ComponentActivity() {
  private val vm: AppViewModel by viewModels()
  private var voiceRequest by mutableIntStateOf(0)
  override fun onCreate(savedInstanceState: Bundle?) {
   super.onCreate(savedInstanceState); enableEdgeToEdge()
-  if (intent.getBooleanExtra("voice", false)) voiceRequest++
+  if (savedInstanceState == null && intent.component?.className == "$packageName.VoiceEntry") voiceRequest++
   setContent { MainApp(vm, voiceRequest) }
  }
  override fun onNewIntent(intent: Intent) {
   super.onNewIntent(intent)
-  if (intent.getBooleanExtra("voice", false)) voiceRequest++
+  if (intent.component?.className == "$packageName.VoiceEntry") voiceRequest++
  }
  override fun onStop() { vm.stopSpeech(); super.onStop() }
 }
@@ -73,12 +78,28 @@ import java.time.format.DateTimeFormatter
  var editingSkill by remember { mutableStateOf<Skill?>(null) }
  var deleteMemory by remember { mutableStateOf<Memory?>(null) }
  var deleteConversation by remember { mutableStateOf<Conversation?>(null) }
- var selectedMemories by rememberSaveable { mutableStateOf(setOf<String>()) }
- var csv by rememberSaveable { mutableStateOf("") }
+ var selectedMemories by rememberSaveable { mutableStateOf(listOf<String>()) }
+ var exportIds by rememberSaveable { mutableStateOf(listOf<String>()) }
+ val draftId by vm.openDraft.collectAsStateWithLifecycle()
+ LaunchedEffect(draftId) {
+  draftId?.let { id ->
+   vm.openDraft.value = null
+   context.startActivity(Intent(context, CardActivity::class.java).putExtra(CardActivity.CARD_DRAFT_ID, id))
+  }
+ }
+ fun leaveChat() {
+  if (vm.busy.value) vm.cancel() else vm.stopSpeech()
+  vm.active.value = null
+  route = "chats"
+ }
+ BackHandler(enabled = route != "home") {
+  if (route.startsWith("chat:")) leaveChat() else route = "home"
+ }
  val snackbar = remember { SnackbarHostState() }
  val scope = rememberCoroutineScope()
  val mic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-  if (granted) vm.active.value?.let(vm::listen) else vm.notify("麦克风未开启，你仍可以输入文字")
+  if (granted && route.startsWith("chat:")) vm.listen(route.substringAfter(":"))
+  else if (!granted) vm.notify("麦克风未开启，你仍可以输入文字")
  }
  fun listen(id: String) {
   vm.active.value = id
@@ -91,19 +112,37 @@ import java.time.format.DateTimeFormatter
  val skillImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
   if (uri != null) scope.launch {
    runCatching {
-    context.contentResolver.openInputStream(uri)!!.bufferedReader().use { reader ->
-     val chars = CharArray(65537); val n = reader.read(chars)
-     require(n <= 65536 && reader.read() == -1) { "技能文件不能超过 64KB" }
-     String(chars, 0, n.coerceAtLeast(0))
+    withContext(Dispatchers.IO) {
+     val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+      val output = java.io.ByteArrayOutputStream()
+      val buffer = ByteArray(8192)
+      while (true) {
+       val read = input.read(buffer)
+       if (read < 0) break
+       require(output.size() + read <= 65536) { "技能文件不能超过 64KB" }
+       output.write(buffer, 0, read)
+      }
+      output.toByteArray()
+     } ?: error("无法读取文件")
+     bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
     }
    }.onSuccess(vm::importSkill).onFailure { vm.notify(it.message ?: "无法读取文件") }
   }
  }
  val csvSave = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+  val ids = exportIds.toSet()
+  exportIds = emptyList()
   if (uri == null) vm.notify("已取消保存")
   else scope.launch {
-   runCatching { context.contentResolver.openOutputStream(uri)!!.use { it.write(csv.toByteArray()) } }
-    .onSuccess { vm.notify("CSV 已保存") }
+   runCatching {
+    withContext(Dispatchers.IO) {
+     val selected = vm.dao.memoryList().filter { !it.pending && it.id in ids }
+     check(selected.isNotEmpty())
+     val bytes = MemoryContext.csv(selected).toByteArray()
+     context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(bytes) }
+    }
+   }
+    .onSuccess { selectedMemories = emptyList(); vm.notify("CSV 已保存") }
     .onFailure { vm.notify("保存失败，请重新选择位置") }
   }
  }
@@ -124,12 +163,12 @@ import java.time.format.DateTimeFormatter
       NavigationBarItem(
        selected = route == key,
        onClick = { route = key },
-       icon = { Text(when (key) { "home" -> "◉"; "chats" -> "◌"; "memories" -> "◇"; "skills" -> "✦"; else -> "☰" }) },
+       icon = { CompanionIcon(key) },
        label = { Text(label) },
        colors = NavigationBarItemDefaults.colors(
         indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
         selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        selectedTextColor = MaterialTheme.colorScheme.onSecondaryContainer
+        selectedTextColor = MaterialTheme.colorScheme.primary
        )
       )
      }
@@ -141,7 +180,7 @@ import java.time.format.DateTimeFormatter
     if (!ready) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
     else when {
      route == "home" -> HomePage(
-      prefs, memories.count { it.enabled && !it.pending }, vm,
+      prefs, memories.count { it.enabled && !it.pending && it.kind != "summary" }, vm,
       onChat = { vm.createConversation { route = "chat:$it" } },
       onVoice = { vm.createConversation { route = "chat:$it"; listen(it) } },
       onCards = { cards() },
@@ -156,51 +195,75 @@ import java.time.format.DateTimeFormatter
        }
       }
      }
-     route.startsWith("chat:") -> ChatPage(route.substringAfter(":"), vm, onBack = {
-      vm.stopSpeech(); if (vm.busy.value) vm.cancel(); route = "chats"
-     }, onVoice = { listen(route.substringAfter(":")) }, onCards = { cards() })
+     route.startsWith("chat:") -> ChatPage(route.substringAfter(":"), vm, onBack = { leaveChat() }, onVoice = { listen(route.substringAfter(":")) }, onCards = { cards() })
      route == "memories" -> {
       var query by rememberSaveable { mutableStateOf("") }
+      var filter by rememberSaveable { mutableStateOf("全部") }
+      val selected = remember(memories, selectedMemories) {
+       memories.filter { !it.pending && it.id in selectedMemories }.map { it.id }
+      }
+      val visible = remember(memories, query, filter) {
+       memories.filter { record ->
+        val match = when (filter) {
+         "待确认" -> record.pending
+         "已停用" -> !record.enabled && !record.pending
+         "已记住" -> record.enabled && !record.pending
+         else -> true
+        }
+        match && (query.isBlank() || listOf(record.title, record.content, record.aliases).any { it.contains(query.trim(), true) })
+       }
+      }
+      val pending = memories.count { it.pending }
       ListPage("记忆小屋", "你决定什么值得被记住。", "添一条", { editingMemory = Memory(title = "", content = "") }) {
        item {
         OutlinedTextField(
-         query, { query = it },
-         placeholder = { Text("搜索记忆与关键词") },
-         modifier = Modifier.fillMaxWidth(),
-         singleLine = true,
-         shape = RoundedCornerShape(18.dp)
+         query, { query = it }, placeholder = { Text("搜索记忆与关键词") },
+         trailingIcon = if (query.isNotEmpty()) { { TextButton(onClick = { query = "" }) { Text("清空") } } } else null,
+         modifier = Modifier.fillMaxWidth().testTag("memory-filter"), singleLine = true, shape = RoundedCornerShape(18.dp)
         )
-       }
-       item {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-         Text("已选 ${selectedMemories.size} 条", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-         TextButton(onClick = {
-          if (selectedMemories.isEmpty()) vm.notify("先勾选需要导出的记忆")
-          else { csv = MemoryContext.csv(memories.filter { it.id in selectedMemories }); csvSave.launch("绒伴记忆.csv") }
-         }) { Text("导出 CSV") }
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+         listOf("全部", "已记住", "待确认", "已停用").forEach { name ->
+          FilterChip(filter == name, { filter = name }, label = { Text(if (name == "待确认" && pending > 0) "$name $pending" else name) })
+         }
         }
        }
-       val visible = memories.filter { query.isBlank() || (it.title + it.content + it.aliases).contains(query, true) }
-       if (visible.isEmpty()) item { CompanionEmpty("这里还很安静", "告诉绒伴：记住，我喜欢清淡的食物。") }
+       if (selected.isNotEmpty()) item {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+         Text("已选 ${selected.size} 条", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+         TextButton(onClick = { selectedMemories = emptyList() }) { Text("取消选择") }
+         TextButton(onClick = { exportIds = selected; csvSave.launch("绒伴记忆.csv") }) { Text("导出 CSV") }
+        }
+       }
+       if (visible.isEmpty()) item {
+        if (memories.isEmpty()) CompanionEmpty("这里还很安静", "告诉绒伴：记住，我喜欢清淡的食物。")
+        else CompanionEmpty("没有找到相符的记忆", "换个关键词，或切换上面的筛选条件。", showPet = false)
+       }
        items(visible, key = { it.id }) { m ->
         CompanionPanel {
-         Row(verticalAlignment = Alignment.Top) {
-          Checkbox(checked = m.id in selectedMemories, onCheckedChange = { selectedMemories = if (it) selectedMemories + m.id else selectedMemories - m.id })
-          Column(Modifier.weight(1f).padding(start = 4.dp, top = 10.dp).clickableRow { editingMemory = m }) {
-           Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(m.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            StatusMark(if (m.pending) "待确认" else if (!m.enabled) "已停用" else if (m.kind == "summary") "近况" else "记得", quiet = !m.enabled || m.pending)
-           }
-           Text(m.content, Modifier.padding(top = 6.dp), maxLines = 4, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
-           Text(m.source, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-          }
+         Row(verticalAlignment = Alignment.CenterVertically) {
+          StatusMark(if (m.pending) "待确认" else if (!m.enabled) "已停用" else if (m.kind == "summary") "近况" else "已记住", quiet = !m.enabled || m.pending)
+          Text(m.source, Modifier.weight(1f).padding(start = 10.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+          if (!m.pending) Checkbox(checked = m.id in selected, onCheckedChange = { selectedMemories = if (it) selected + m.id else selected - m.id },
+           modifier = Modifier.semantics { contentDescription = "选择导出：${m.title}" })
          }
-         Row {
+         Column(Modifier.fillMaxWidth().clickable(onClickLabel = "编辑记忆") { editingMemory = m }.padding(vertical = 6.dp)) {
+          if (m.title.isNotBlank() && !m.content.startsWith(m.title)) {
+           Text(m.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+          }
+          Text(m.content, maxLines = 5, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
+          if (m.aliases.isNotBlank()) Text(m.aliases, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+         }
+         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
           if (m.pending) TextButton(onClick = { vm.saveMemory(m.copy(pending = false)) }) { Text("记住这件事") }
-          TextButton(onClick = { vm.saveCard(m.title, m.content, "memory"); cards() }) { Text("做成卡片") }
-          TextButton(onClick = { deleteMemory = m }) { Text(if (m.pending) "忽略" else "遗忘") }
+          else TextButton(onClick = { vm.saveCard(m.title, m.content, "memory") }) { Text("做成卡片") }
+          TextButton(onClick = { editingMemory = m }) { Text("编辑") }
+          TextButton(onClick = { deleteMemory = m }) { Text(if (m.pending) "忽略" else "遗忘", color = MaterialTheme.colorScheme.error) }
          }
         }
+       }
+       if (visible.any { !it.pending } && selected.isEmpty()) item {
+        Text("勾选记忆可导出 CSV。待确认的建议不会导出。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
        }
       }
      }
@@ -215,7 +278,7 @@ import java.time.format.DateTimeFormatter
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
          StatusMark(if (s.executor in listOf("remember", "recall", "focus", "card")) "本地" else "AI")
          Spacer(Modifier.weight(1f))
-         Switch(s.enabled, { vm.saveSkill(s.copy(enabled = it)) })
+         Switch(s.enabled, { vm.saveSkill(s.copy(enabled = it)) }, modifier = Modifier.semantics { contentDescription = "启用技能：${s.name}" })
         }
        }
       }
@@ -238,6 +301,7 @@ import java.time.format.DateTimeFormatter
   editingSkill?.let { s ->
    SkillDialog(s, onDismiss = { editingSkill = null }, onSave = { vm.saveSkill(it); editingSkill = null }, onDelete = { vm.deleteSkill(s); editingSkill = null }, onRun = { updated, input ->
     editingSkill = null
+    if (updated.executor == "card") { cards(); return@SkillDialog }
     vm.createConversation { id ->
      route = "chat:$id"
      val command = when (updated.executor) {
@@ -254,10 +318,10 @@ import java.time.format.DateTimeFormatter
    })
   }
   deleteMemory?.let { m ->
-   AlertDialog(onDismissRequest = { deleteMemory = null }, title = { Text("移除这条记忆？") }, text = { Text("后续相遇不再引用它。原始对话会保留，近期摘要也会清理。") }, confirmButton = { TextButton(onClick = { vm.forget(m); deleteMemory = null }) { Text("遗忘") } }, dismissButton = { TextButton(onClick = { deleteMemory = null }) { Text("保留") } })
+   AlertDialog(onDismissRequest = { deleteMemory = null }, title = { Text(if (m.pending) "忽略这条建议？" else "移除这条记忆？") }, text = { Text(when { m.pending -> "只删除这条建议。原始对话和已确认的记忆会保留。" ; m.kind == "summary" -> "只删除这条摘要。原始对话会保留。" ; else -> "新对话不再引用这条记忆。近期摘要会一并清理，原始对话和卡片会保留。" }) }, confirmButton = { TextButton(onClick = { vm.forget(m); deleteMemory = null }) { Text(if (m.pending) "忽略" else "遗忘") } }, dismissButton = { TextButton(onClick = { deleteMemory = null }) { Text("保留") } })
   }
   deleteConversation?.let { c ->
-   AlertDialog(onDismissRequest = { deleteConversation = null }, title = { Text("删除这段对话？") }, text = { Text("对话内容会删除，已确认的记忆单独保留。") }, confirmButton = { TextButton(onClick = { vm.removeConversation(c); deleteConversation = null }) { Text("删除") } }, dismissButton = { TextButton(onClick = { deleteConversation = null }) { Text("取消") } })
+   AlertDialog(onDismissRequest = { deleteConversation = null }, title = { Text("删除这段对话？") }, text = { Text("对话和由它生成的待确认建议会删除，已确认的记忆和卡片单独保留。") }, confirmButton = { TextButton(onClick = { vm.removeConversation(c); deleteConversation = null }) { Text("删除") } }, dismissButton = { TextButton(onClick = { deleteConversation = null }) { Text("取消") } })
   }
  }
 }
@@ -271,77 +335,6 @@ private fun Modifier.clickableRow(onClick: () -> Unit) = clickable(onClick = onC
  }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun HomePage(p: Preferences, memoryCount: Int, vm: AppViewModel, onChat: () -> Unit, onVoice: () -> Unit, onCards: () -> Unit, onMemory: () -> Unit, onNotification: () -> Unit) {
- val state by vm.speechState.collectAsStateWithLifecycle()
- var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
- LaunchedEffect(p.focusEnds) {
-  now = System.currentTimeMillis()
-  while (p.focusEnds > now) { kotlinx.coroutines.delay(1000); now = System.currentTimeMillis() }
- }
- val focusing = p.focusEnds > now
- LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-  item {
-   Row(verticalAlignment = Alignment.CenterVertically) {
-    Text("绒伴  /  RONGBAN", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
-    Text(LocalDate.now().format(DateTimeFormatter.ofPattern("MM月dd日")), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-   }
-  }
-  item {
-   Text("今天，也陪着你。", style = MaterialTheme.typography.headlineLarge)
-   Text("${p.petName}记得你，也想听听你的今天。", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-  }
-  item {
-   Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer), shape = RoundedCornerShape(40.dp, 40.dp, 24.dp, 24.dp)) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 14.dp)) {
-     Pet(Modifier.size(196.dp), if (focusing) "sleep" else state)
-     Text(if (focusing) "安静陪你专注" else "轻轻说一句，我在听。", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-    }
-   }
-  }
-  item {
-   Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-    Button(onClick = onVoice, modifier = Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(26.dp)) { Text("◉  和我说话") }
-    FilledTonalButton(onClick = onChat, modifier = Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(26.dp)) { Text("写点什么") }
-   }
-  }
-  item {
-   Text("此刻的心情", style = MaterialTheme.typography.titleMedium)
-   Row(Modifier.padding(top = 8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-    listOf("平静", "开心", "有点累", "焦虑").forEach { m ->
-     FilterChip(selected = p.mood == m, onClick = { vm.updatePreferences { it.copy(mood = m) } }, label = { Text(m) })
-    }
-   }
-  }
-  item {
-   Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-    Card(onClick = onMemory, modifier = Modifier.weight(1f), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer), elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)) {
-     Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-      Text("$memoryCount", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
-      Text("珍藏的记忆", style = MaterialTheme.typography.bodyMedium)
-     }
-    }
-    Card(onClick = onCards, modifier = Modifier.weight(1f), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer), elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)) {
-     Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-      Text("◇", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.secondary)
-      Text("卡片工作室", style = MaterialTheme.typography.bodyMedium)
-     }
-    }
-   }
-  }
-  item {
-   CompanionPanel {
-    Text(if (focusing) "${p.focusLabel} · ${(p.focusEnds - now + 59999) / 60000} 分钟" else "一起，专注一小会儿", style = MaterialTheme.typography.titleMedium)
-    Text("把注意力交给眼前的一件事。后台提醒可能稍有延迟。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    Row {
-     if (p.focusEnds > 0) TextButton(onClick = vm::stopFocus) { Text("结束专注") }
-     else TextButton(onClick = { vm.startFocus(25, "陪你专注"); onNotification() }) { Text("开始 25 分钟") }
-    }
-   }
-  }
- }
-}
-
 @Composable private fun ChatPage(id: String, vm: AppViewModel, onBack: () -> Unit, onVoice: () -> Unit, onCards: () -> Unit) {
  val messages by remember(id) { vm.dao.messages(id) }.collectAsStateWithLifecycle(initialValue = emptyList())
  val busy by vm.busy.collectAsStateWithLifecycle()
@@ -349,9 +342,14 @@ private fun Modifier.clickableRow(onClick: () -> Unit) = clickable(onClick = onC
  val partial by vm.voiceText.collectAsStateWithLifecycle()
  val recognized by vm.recognizedText.collectAsStateWithLifecycle()
  var text by rememberSaveable(id) { mutableStateOf("") }
- LaunchedEffect(recognized) { if (recognized.isNotBlank()) { text = recognized; vm.recognizedText.value = "" } }
+ LaunchedEffect(recognized) { if (recognized.isNotBlank()) { text = text + recognized; vm.recognizedText.value = "" } }
  val scroll = rememberLazyListState()
- LaunchedEffect(messages.size, messages.lastOrNull()?.content) { if (messages.isNotEmpty()) scroll.animateScrollToItem(messages.lastIndex) }
+ val focus = LocalFocusManager.current
+ LaunchedEffect(messages.size) {
+  if (messages.isNotEmpty() && (messages.last().role == "user" || scroll.firstVisibleItemIndex == 0 || !scroll.canScrollForward)) {
+   scroll.scrollToItem(messages.lastIndex)
+  }
+ }
  Column(Modifier.fillMaxSize().imePadding()) {
   Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -362,7 +360,15 @@ private fun Modifier.clickableRow(onClick: () -> Unit) = clickable(onClick = onC
   }
   HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
   LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = scroll, contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-   if (messages.isEmpty()) item { CompanionEmpty("我在这里", "可以聊天，也可以说：记住，我喜欢……") }
+   if (messages.isEmpty()) item {
+    CompanionEmpty("我在这里", "记住、回忆和专注都能离线用。")
+    Text("点一下填入指令，改好再发送。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+     listOf("记住" to "记住：", "回忆" to "回忆：", "专注 25 分钟" to "开始专注二十五分钟").forEach { (label, command) ->
+      AssistChip(onClick = { text = command }, enabled = text.isBlank(), label = { Text(label) })
+     }
+    }
+   }
    items(messages, key = { it.id }) { m ->
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (m.role == "user") Alignment.End else Alignment.Start) {
      ChatBubble(m.role, m.state, m.content)
@@ -370,25 +376,36 @@ private fun Modifier.clickableRow(onClick: () -> Unit) = clickable(onClick = onC
       val previousUser = messages.takeWhile { it.id != m.id }.lastOrNull { it.role == "user" }
       TextButton(onClick = { previousUser?.let { vm.send(id, it.content) } }) { Text("重试") }
      }
-     if (m.role == "assistant" && m.content.isNotBlank()) Row {
+     if (m.role == "assistant" && m.content.isNotBlank() && m.state == "complete") Row {
       TextButton(enabled = m.state != "streaming", onClick = { vm.speak(m.content) }) { Text("朗读") }
-      TextButton(enabled = m.state != "streaming", onClick = { vm.saveCard("这一段相遇", m.content); onCards() }) { Text("做成卡片") }
+      TextButton(enabled = m.state != "streaming", onClick = { vm.saveCard("这一段相遇", m.content) }) { Text("做成卡片") }
      }
     }
    }
   }
   AnimatedVisibility(speech == "preparing") { Text("正在准备本地语音，出现「正在听」后再说话。", Modifier.padding(horizontal = 20.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium) }
-  AnimatedVisibility(speech == "listening") { Text(partial.ifBlank { "正在听，停顿后自动完成，最多 30 秒。" }, Modifier.padding(horizontal = 20.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium) }
+  AnimatedVisibility(speech == "listening") { Text(partial.ifBlank { "正在听，停顿后自动完成，最多 30 秒。" }, Modifier.semantics { liveRegion = LiveRegionMode.Polite }.padding(horizontal = 20.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium) }
   if (busy) Row(Modifier.padding(horizontal = 20.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
    Text(" 绒伴正在回应", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
    TextButton(onClick = vm::cancel) { Text("停止") }
   }
+  val command = remember(text) { CommandParser.parse(text) }
+  val online = command == Command.Chat || command == Command.Review || command == Command.Encourage
+  if (!busy && text.isNotBlank()) Text(
+   if (online) "自由聊天和 AI 技能会将相关内容发给所选模型" else "本地指令 · 无需联网",
+   modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
+   color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
   Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 2.dp) {
    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
     OutlinedTextField(text, { text = it }, placeholder = { Text("告诉绒伴……") }, modifier = Modifier.weight(1f).testTag("chat-input"), maxLines = 4, shape = RoundedCornerShape(22.dp))
-    FilledTonalIconButton(onClick = { if (speech == "speaking") vm.stopSpeech() else onVoice() }, enabled = !busy && speech != "preparing") { Text(if (speech == "listening" || speech == "speaking") "■" else "◉") }
-    Button(onClick = { val value = text; text = ""; vm.send(id, value) }, enabled = text.isNotBlank() && !busy && speech != "listening" && speech != "preparing", contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) { Text("发送") }
+    FilledTonalIconButton(
+     onClick = { if (speech == "speaking" || speech == "preparing") vm.stopSpeech() else onVoice() },
+     enabled = !busy, modifier = Modifier.semantics {
+      contentDescription = when (speech) { "speaking" -> "停止朗读"; "listening" -> "结束录音"; "preparing" -> "取消准备"; else -> "开始语音输入" }
+     }
+    ) { CompanionIcon(if (speech in listOf("listening", "speaking", "preparing")) "stop" else "voice") }
+    Button(onClick = { val value = text; text = ""; focus.clearFocus(); vm.send(id, value) }, enabled = text.isNotBlank() && !busy && speech != "listening" && speech != "preparing", contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) { Text("发送") }
    }
   }
  }
@@ -445,6 +462,14 @@ private fun Modifier.clickableRow(onClick: () -> Unit) = clickable(onClick = onC
  var config by remember(p.activeProvider, p.providers) { mutableStateOf(p.provider()) }
  var apiKey by remember(config.id) { mutableStateOf("") }
  var drafting by remember { mutableStateOf(false) }
+ val stored = p.providers.firstOrNull { it.id == config.id }
+ val canReuse = stored != null && config.canReuseKey(stored)
+ var hasKey by remember(config.id) { mutableStateOf(false) }
+ val providerStatus by vm.status.collectAsStateWithLifecycle()
+ LaunchedEffect(config.id, p.providers, providerStatus == "模型配置已保存") {
+  val id = config.id
+  hasKey = withContext(Dispatchers.IO) { vm.credentials.get(id).isNotBlank() }
+ }
  ListPage("我的绒伴", "把陪伴调成舒服的样子。") {
   item {
    CompanionPanel {
@@ -468,9 +493,9 @@ private fun Modifier.clickableRow(onClick: () -> Unit) = clickable(onClick = onC
     Text("情境记忆", style = MaterialTheme.typography.titleLarge)
     Row(verticalAlignment = Alignment.CenterVertically) {
      Text("使用记忆与近期摘要", Modifier.weight(1f))
-     Switch(p.memoryEnabled, { value -> vm.updatePreferences { it.copy(memoryEnabled = value) } })
+     Switch(p.memoryEnabled, { value -> if (value) vm.updatePreferences { it.copy(memoryEnabled = true) } else vm.disableContext() }, modifier = Modifier.semantics { contentDescription = "使用记忆与近期摘要" })
     }
-    Text("自动提取的内容需要你确认。关闭后，记忆仍留在本地。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text("自动提取的内容要经你确认。关闭后，模型不再使用跨会话记忆，仍可手动保存和本地回忆。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
    }
   }
   item {
@@ -480,7 +505,7 @@ private fun Modifier.clickableRow(onClick: () -> Unit) = clickable(onClick = onC
   item {
    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
     p.providers.forEach { provider ->
-     FilterChip(p.activeProvider == provider.id && !drafting, onClick = { drafting = false; vm.updatePreferences { it.copy(activeProvider = provider.id) } }, label = { Text(provider.name) })
+     FilterChip(p.activeProvider == provider.id && !drafting, onClick = { drafting = false; config = provider; apiKey = ""; vm.updatePreferences { it.copy(activeProvider = provider.id) } }, label = { Text(provider.name) })
     }
     FilterChip(drafting, onClick = { drafting = true; config = ProviderConfig(id = newId(), name = "自定义模型", baseUrl = "", model = ""); apiKey = "" }, label = { Text("＋ 添加") })
    }
@@ -495,7 +520,8 @@ private fun Modifier.clickableRow(onClick: () -> Unit) = clickable(onClick = onC
     }
     OutlinedTextField(config.baseUrl, { config = config.copy(baseUrl = it) }, label = { Text("Base URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
     OutlinedTextField(config.model, { config = config.copy(model = it) }, label = { Text("模型名称") }, modifier = Modifier.fillMaxWidth())
-    OutlinedTextField(apiKey, { apiKey = it }, label = { Text(if (vm.credentials.get(config.id).isBlank()) "API Key" else "API Key 已保存，留空保留") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+    if (hasKey && !canReuse) Text("服务器变更后需重新输入 API Key。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    OutlinedTextField(apiKey, { apiKey = it }, label = { Text(if (hasKey && canReuse) "API Key 已保存，留空保留" else "API Key") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
      Button(enabled = config.baseUrl.isNotBlank() && config.model.isNotBlank(), onClick = { vm.saveProvider(config, apiKey.takeIf { it.isNotBlank() }); apiKey = ""; drafting = false }) { Text("保存配置") }
      TextButton(onClick = { vm.testProvider(config, apiKey.takeIf { it.isNotBlank() }) }) { Text("测试连接") }

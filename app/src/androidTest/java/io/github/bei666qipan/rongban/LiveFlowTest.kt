@@ -37,8 +37,6 @@ import java.io.File
   ui.onAllNodesWithText("绒伴 · 请求未完成").assertCountEquals(0)
   screenshot("context-chat")
   ui.onAllNodesWithText("做成卡片").onLast().performClick()
-  ui.waitUntil(15000) {ui.onAllNodesWithText("卡片工作室").fetchSemanticsNodes().isNotEmpty()}
-  ui.onAllNodesWithText("这一段相遇").onFirst().performClick()
   ui.waitUntil(15000) {ui.onAllNodesWithText("卡片预览").fetchSemanticsNodes().isNotEmpty()}
   ui.waitUntil(15000) {ui.onAllNodesWithContentDescription("导出图片预览").fetchSemanticsNodes().isNotEmpty()}
   screenshot("card-preview")

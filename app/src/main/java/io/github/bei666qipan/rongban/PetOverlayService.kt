@@ -7,6 +7,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
 import android.app.*
 import android.content.Intent
+import android.content.ComponentName
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.IBinder
@@ -22,7 +23,7 @@ class PetOverlayService:Service() {
  private var paused=false
  private val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
  private var breathing:ObjectAnimator?=null
- private fun animatePet(state:String) {val image=pet ?: return;breathing?.cancel();image.contentDescription="绒伴桌宠：$state";if(paused || state=="sleep") {image.alpha=.6f;return};image.alpha=1f;breathing=ObjectAnimator.ofFloat(image,"scaleY",1f,1.045f,1f).apply {duration=if(state in listOf("listening","speaking")) 800 else if(state in listOf("thinking","preparing")) 1200 else 2800;repeatCount=ValueAnimator.INFINITE;start()}}
+ private fun animatePet(state:String) {val image=pet ?: return;breathing?.cancel();image.contentDescription=when { paused -> "绒伴正在休息"; state=="speaking" -> "绒伴正在朗读"; state=="listening" -> "绒伴正在听"; else -> "绒伴悬浮桌宠，点击开始语音输入" };if(paused || state=="sleep") {image.alpha=.6f;return};image.alpha=1f;breathing=ObjectAnimator.ofFloat(image,"scaleY",1f,1.045f,1f).apply {duration=if(state in listOf("listening","speaking")) 800 else if(state in listOf("thinking","preparing")) 1200 else 2800;repeatCount=ValueAnimator.INFINITE;start()}}
  override fun onBind(intent:Intent?):IBinder?=null
  override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int {
   when(intent?.action) { "stop"->{stopSelf();return START_NOT_STICKY};"pause"->{paused=!paused;animatePet(CompanionState.emotion.value);startForeground(31,notification());return START_NOT_STICKY} }
@@ -45,12 +46,16 @@ class PetOverlayService:Service() {
   val params=WindowManager.LayoutParams((88*dp).toInt(),(88*dp).toInt(),WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,PixelFormat.TRANSLUCENT).apply { gravity=Gravity.TOP or Gravity.START;x=prefs.getInt("x",0);y=prefs.getInt("y",400) }
   val image=ImageView(this).apply { setImageResource(R.drawable.ic_pet);contentDescription="绒伴悬浮桌宠，点击互动";background=GradientDrawable().apply {setColor(0xFFDDE8DC.toInt());setStroke((1.5f*dp).toInt(),0xFFB7C2B5.toInt());cornerRadius=48*dp};clipToOutline=true;elevation=6*dp }
   var startX=0;var startY=0;var downX=0f;var downY=0f;var moving=false
+  image.setOnClickListener {
+   if (!paused) startActivity(Intent().setComponent(ComponentName(this, "$packageName.VoiceEntry"))
+    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+  }
   image.setOnTouchListener { _,event ->
    when(event.action) {
     MotionEvent.ACTION_DOWN->{startX=params.x;startY=params.y;downX=event.rawX;downY=event.rawY;moving=false}
     MotionEvent.ACTION_MOVE->{val dx=event.rawX-downX;val dy=event.rawY-downY;moving=moving || abs(dx)+abs(dy)>10*dp;params.x=(startX+dx).toInt().coerceIn(0,(resources.displayMetrics.widthPixels-params.width).coerceAtLeast(0));params.y=(startY+dy).toInt().coerceIn(0,(resources.displayMetrics.heightPixels-params.height).coerceAtLeast(0));runCatching { windows.updateViewLayout(image,params) }}
     MotionEvent.ACTION_UP->{
-     if(!moving && !paused) startActivity(Intent(this,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra("voice",true))
+     if(!moving && !paused) image.performClick()
      else if(moving) { val edge=if(params.x+params.width/2<resources.displayMetrics.widthPixels/2) 0 else resources.displayMetrics.widthPixels-params.width;ValueAnimator.ofInt(params.x,edge).apply { duration=220;addUpdateListener {params.x=it.animatedValue as Int;runCatching { windows.updateViewLayout(image,params) }};start()};prefs.edit().putInt("x",edge).putInt("y",params.y).apply() }
     }
    };true

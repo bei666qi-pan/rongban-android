@@ -39,7 +39,21 @@ fun newId() = UUID.randomUUID().toString()
  @Query("DELETE FROM CardDraft WHERE id=:id") suspend fun deleteCard(id:String)
  @Query("DELETE FROM Message WHERE conversationId=:id") suspend fun deleteMessages(id:String)
  @Query("DELETE FROM Conversation WHERE id=:id") suspend fun deleteConversationRow(id:String)
- @Transaction suspend fun deleteConversation(id:String) { deleteMessages(id);deleteConversationRow(id) }
+ @Query("DELETE FROM Memory WHERE kind='summary'") suspend fun clearSummaries()
+ @Query("DELETE FROM Memory WHERE pending=1 AND sourceConversationId=:id") suspend fun deleteSuggestions(id: String)
+ @Transaction suspend fun deleteConversation(id: String) {
+  deleteSuggestions(id)
+  deleteMessages(id)
+  deleteConversationRow(id)
+ }
+ @Transaction suspend fun saveReviewed(memory: Memory, invalidate: Boolean) {
+  if (invalidate) clearSummaries()
+  put(memory)
+ }
+ @Transaction suspend fun forgetMemory(id: String, invalidate: Boolean) {
+  deleteMemory(id)
+  if (invalidate) clearSummaries()
+ }
 }
 @Database(entities=[Conversation::class,Message::class,Memory::class,Skill::class,CardDraft::class],version=1,exportSchema=true)
 abstract class RongbanDatabase:RoomDatabase() { abstract fun dao():RongbanDao }
