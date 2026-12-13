@@ -2,6 +2,11 @@ package io.github.bei666qipan.rongban
 
 import android.graphics.Bitmap
 import androidx.compose.ui.test.*
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
+import java.util.regex.Pattern
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -29,9 +34,23 @@ class OfflineJourneyTest {
    File(evidence, "$name.png").outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
   } finally { image.recycle() }
  }
+ // Busy hosted emulators can display an ANR from the *launcher* over an
+ // otherwise responsive activity. Never dismiss an app failure or permission prompt.
+ private fun waitForLauncher() {
+  val device = UiDevice.getInstance(instrumentation)
+  val launcherDialog = By.pkg("android").text(Pattern.compile("Pixel Launcher isn['’]t responding"))
+  if (!device.hasObject(launcherDialog)) return
+  val wait = device.findObject(By.res("android", "aerr_wait"))
+   ?: device.findObject(By.pkg("android").text("Wait"))
+   ?: error("The emulator launcher is unresponsive")
+  wait.click()
+  check(device.wait(Until.gone(launcherDialog), 5000L))
+  Thread.sleep(450)
+ }
  private fun shot(name: String) {
   ui.waitForIdle()
   Thread.sleep(700)
+  waitForLauncher()
   save(name, checkNotNull(instrumentation.uiAutomation.takeScreenshot()))
  }
  private fun waitFor(text: String) {
@@ -111,7 +130,9 @@ class OfflineJourneyTest {
    tap("‹ 工作室")
    waitFor("卡片工作室")
    shot("12-studio")
-   androidx.test.uiautomator.UiDevice.getInstance(instrumentation).pressBack()
+   // The IME or another system window may consume a global Back key.
+   // Test the explicit return action in the card studio instead.
+   ui.onNodeWithText("返回").performSemanticsAction(SemanticsActions.OnClick)
    waitFor("记忆小屋")
    tap("技能")
    waitFor("技能口袋")

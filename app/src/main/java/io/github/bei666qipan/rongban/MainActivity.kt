@@ -464,8 +464,11 @@ private fun Modifier.clickableRow(onClick: () -> Unit) = clickable(onClick = onC
  var drafting by remember { mutableStateOf(false) }
  val stored = p.providers.firstOrNull { it.id == config.id }
  val canReuse = stored != null && config.canReuseKey(stored)
- val hasKey by produceState(false, config.id, p.providers) {
-  value = withContext(Dispatchers.IO) { vm.credentials.get(config.id).isNotBlank() }
+ var hasKey by remember(config.id) { mutableStateOf(false) }
+ val providerStatus by vm.status.collectAsStateWithLifecycle()
+ LaunchedEffect(config.id, p.providers, providerStatus == "模型配置已保存") {
+  val id = config.id
+  hasKey = withContext(Dispatchers.IO) { vm.credentials.get(id).isNotBlank() }
  }
  ListPage("我的绒伴", "把陪伴调成舒服的样子。") {
   item {
